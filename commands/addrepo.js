@@ -1,51 +1,42 @@
 const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 
-function parseGitHubRepo(input) {
-  // Remove leading/trailing whitespace
-  input = input.trim();
-
-  // Pattern 1: owner/repo format
-  const simplePattern = /^([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)$/;
-  const simpleMatch = input.match(simplePattern);
-  if (simpleMatch) {
-    return `${simpleMatch[1]}/${simpleMatch[2]}`;
-  }
-
-  // Pattern 2: GitHub URL (with or without protocol, with or without .git)
-  const urlPattern = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?(?:\/)?$/;
-  const urlMatch = input.match(urlPattern);
-  if (urlMatch) {
-    return `${urlMatch[1]}/${urlMatch[2]}`;
-  }
-
-  return null;
-}
-
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('addrepo')
-    .setDescription('Monitor a GitHub repo for updates')
+    .setDescription('Monitor a GitHub, GitLab or Forgejo repository for updates')
     .addStringOption(option =>
       option.setName('repo')
-        .setDescription('Repository in owner/repo format or GitHub URL')
+        .setDescription('GitHub owner/repo or a full repository URL')
         .setRequired(true)
     ),
-  async execute(interaction, data, writeData) {
-    const input = interaction.options.getString('repo');
-    const repo = parseGitHubRepo(input);
-
-    if (!repo) {
+  async execute(interaction, data, writeData, monitor) {
+    const { parseRepo, repoKey, repoLabel } = monitor;
+    const ref = parseRepo(interaction.options.getString('repo'));
+    if (!ref) {
       return interaction.reply({
-        content: 'Invalid repository format. Please use either:\n• `owner/repo`\n• `https://github.com/owner/repo`\n• `github.com/owner/repo`',
+        content: 'Use owner/repo for GitHub or a full GitHub, GitLab or Forgejo repository URL.',
         flags: MessageFlags.Ephemeral
       });
     }
 
-    if (data.repos.some(r => r.repo === repo)) {
-      return interaction.reply({ content: `${repo} is already monitored.`, flags: MessageFlags.Ephemeral });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const label = repoLabel(ref);
+    const exists = () => data.repos.some(r => repoKey(r) === repoKey(ref));
+    if (exists()) return interaction.editReply(`${label} is already monitored.`);
+
+    let project;
+    try {
+      project = await monitor.resolve(ref, true);
+      await monitor.pollRepository(project);
+    } catch (error) {
+      console.error(`Could not add ${label}:`, error.message);
+      return interaction.editReply('Could not verify the repository. Check the URL and that its GitHub, GitLab or Forgejo API is accessible.');
     }
-    data.repos.push({ repo, lastCommit: null, lastTag: null, lastRelease: null });
+
+    // Another command may have added the same project during detection.
+    if (exists()) return interaction.editReply(`${label} is already monitored.`);
+    data.repos.push({ ...project, lastCommit: null });
     writeData();
-    return interaction.reply({ content: `Now monitoring **${repo}**.`, flags: MessageFlags.Ephemeral });
+    return interaction.editReply(`Now monitoring **${label}** (${project.provider}).`);
   }
 };

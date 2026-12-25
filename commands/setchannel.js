@@ -3,7 +3,7 @@ const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 module.exports = {
   data: new SlashCommandBuilder()
     .setName('setchannel')
-    .setDescription('Set the channel for GitHub update notifications')
+    .setDescription('Set the channel for repository update notifications')
     .addChannelOption(option =>
       option.setName('channel')
         .setDescription('The channel to send updates to')

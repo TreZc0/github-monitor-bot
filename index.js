@@ -1,258 +1,370 @@
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs');
+const path = require('node:path');
+const dns = require('node:dns');
+const net = require('node:net');
 const axios = require('axios');
+const ipaddr = require('ipaddr.js');
 const { XMLParser } = require('fast-xml-parser');
 const { Client, Collection, GatewayIntentBits, MessageFlags } = require('discord.js');
 
-// Load tokens
-const TOKENS_FILE = path.resolve(__dirname, 'tokens.json');
-if (!fs.existsSync(TOKENS_FILE)) {
-  console.error('tokens.json not found. Please create one based on the README.');
-  process.exit(1);
-}
-const tokens = JSON.parse(fs.readFileSync(TOKENS_FILE, 'utf8'));
-const DISCORD_TOKEN = tokens.DISCORD_TOKEN;
-const GITHUB_TOKEN = tokens.GITHUB_TOKEN || '';
-if (!DISCORD_TOKEN) {
-  console.error('DISCORD_TOKEN must be defined in tokens.json.');
-  process.exit(1);
-}
+function startBot() {
+  const tokensPath = path.join(__dirname, 'tokens.json');
+  if (!fs.existsSync(tokensPath)) throw new Error('Create tokens.json as described in the README.');
+  const { DISCORD_TOKEN, GITHUB_TOKEN } = JSON.parse(fs.readFileSync(tokensPath, 'utf8'));
+  if (!DISCORD_TOKEN) throw new Error('DISCORD_TOKEN must be defined in tokens.json.');
 
-// Initialize Discord client
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
-client.commands = new Collection();
+  const file = path.join(__dirname, 'repos.json');
+  const data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { repos: [], channels: [] };
+  data.feeds ??= [];
+  const writeData = () => fs.writeFileSync(file, JSON.stringify(data, null, 2));
+  const monitor = createMonitor(data, writeData, GITHUB_TOKEN);
+  if (!fs.existsSync(file)) writeData();
 
-// Load command modules
-const commandsPath = path.join(__dirname, 'commands');
-if (fs.existsSync(commandsPath)) {
-  const commandFiles = fs.readdirSync(commandsPath).filter(f => f.endsWith('.js'));
-  for (const file of commandFiles) {
-    const filePath = path.join(commandsPath, file);
-    const command = require(filePath);
-    client.commands.set(command.data.name, command);
-  }
-}
-
-// Data persistence
-const DATA_FILE = path.resolve(__dirname, 'repos.json');
-let data;
-if (fs.existsSync(DATA_FILE)) {
-  data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-} else {
-  data = { repos: [], feeds: [], channels: [] };
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
-}
-if (!data.feeds) data.feeds = [];
-function writeData() {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
-}
-
-// Register slash commands and start polling when ready
-client.once('ready', async () => {
-  console.log(`Logged in as ${client.user.tag}`);
-
-  // Register commands per guild
-  const guilds = client.guilds.cache.map(g => g.id);
-  for (const guildId of guilds) {
-    const cmdData = client.commands.map(cmd => cmd.data.toJSON());
-    await client.guilds.cache.get(guildId)?.commands.set(cmdData);
+  const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+  const commands = new Collection();
+  for (const name of fs.readdirSync(path.join(__dirname, 'commands'))) {
+    if (!name.endsWith('.js')) continue;
+    const command = require('./commands/' + name);
+    commands.set(command.data.name, command);
   }
 
-  // Initial check and periodic polling
-  await checkAllRepos();
-  setInterval(checkAllRepos, 30 * 60 * 1000);
-
-  await checkAllFeeds();
-  setInterval(checkAllFeeds, 15 * 60 * 1000);
-});
-
-// Command handling
-client.on('interactionCreate', async interaction => {
-  if (!interaction.isChatInputCommand()) return;
-  const command = client.commands.get(interaction.commandName);
-  if (!command) return;
-  try {
-    await command.execute(interaction, data, writeData);
-  } catch (error) {
-    console.error(error);
-    interaction.reply({ content: 'There was an error executing that command.', flags: MessageFlags.Ephemeral });
-  }
-});
-
-// Poll GitHub and send updates
-async function checkAllRepos() {
-  if (!data.channels.length || !data.repos.length) return;
-
-  // Fetch active channels
-  const activeChannels = [];
-  for (const cfg of data.channels) {
+  client.on('interactionCreate', async interaction => {
+    if (!interaction.isChatInputCommand()) return;
+    const command = commands.get(interaction.commandName);
+    if (!command) return;
     try {
-      const ch = await client.channels.fetch(cfg.channelId);
-      if (ch) activeChannels.push(ch);
-    } catch {
-      console.error('Invalid channel config:', cfg);
+      await command.execute(interaction, data, writeData, monitor);
+    } catch (error) {
+      console.error(error);
+      const content = 'There was an error executing that command.';
+      if (interaction.deferred) await interaction.editReply(content);
+      else await interaction.reply({ content, flags: MessageFlags.Ephemeral });
     }
-  }
-  if (!activeChannels.length) return;
-
-  for (const entry of data.repos) {
-    const [owner, name] = entry.repo.split('/');
-    let commitSha, tagName, relObj;
-    let initialCheck = !("lastRelease" in entry) || (entry.lastRelease && entry.lastRelease.length == 0);
-    try {
-      // New commit?
-      const commits = await githubFetch(`https://api.github.com/repos/${owner}/${name}/commits?per_page=1`);
-
-      if (commits[0]?.sha && commits[0]?.sha !== entry.lastCommit) {
-        commitSha = commits[0]?.sha;
-
-        entry.lastCommit = commitSha;
-        entry.lastCommitDate = new Date().toISOString();
-      }
-
-      // New tag?
-      const tags = await githubFetch(`https://api.github.com/repos/${owner}/${name}/tags?per_page=1`);
-      if (tags[0]?.name && tags[0]?.name !== entry.lastTag) {
-        tagName = tags[0]?.name;
-        entry.lastTag = tagName;
-      }
-
-      // New release?
-      const releases = await githubFetch(`https://api.github.com/repos/${owner}/${name}/releases?per_page=1`);
-      if (releases[0] && releases[0].id !== entry.lastRelease) {
-        relObj = releases[0];
-        entry.lastRelease = relObj.id;
-      }
-
-      if (initialCheck) //no announcement for initial check after adding repo
-        return;
-
-      if (relObj) { //send msg in order of priority - release > tag > commit
-        const msg = `New release in **${entry.repo}**: **${relObj.name || relObj.tag_name}** — <${relObj.html_url}>`;
-        activeChannels.forEach(ch => ch.send(msg));
-      } else if (tagName) {
-        const msg = `New tag in **${entry.repo}**: \`${tagName}\` — <https://github.com/${entry.repo}/releases/tag/${tagName}>`;
-        activeChannels.forEach(ch => ch.send(msg));
-      }
-    } catch (err) {
-      console.error(`Error checking ${entry.repo}:`, err.message);
-    }
-  }
-  writeData();
-}
-
-// Extract a "owner/repo" string from a GitHub URL, or null if not a GitHub repo URL
-function repoFromUrl(href) {
-  if (!href) return null;
-  const m = href.match(/github\.com\/([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+?)(?:\/|$)/);
-  return m ? m[1].replace(/\.git$/, '') : null;
-}
-
-// Force an array even if fast-xml-parser gave us a single object
-function asArray(val) {
-  if (!val) return [];
-  return Array.isArray(val) ? val : [val];
-}
-
-// Poll all registered Atom/XML feeds and announce new entries for repos not manually tracked
-async function checkAllFeeds() {
-  if (!data.feeds || !data.feeds.length) return;
-  if (!data.channels.length) return;
-
-  const activeChannels = [];
-  for (const cfg of data.channels) {
-    try {
-      const ch = await client.channels.fetch(cfg.channelId);
-      if (ch) activeChannels.push(ch);
-    } catch {
-      console.error('Invalid channel config:', cfg);
-    }
-  }
-  if (!activeChannels.length) return;
-
-  const parser = new XMLParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    isArray: (name) => name === 'entry' || name === 'item',
   });
 
-  for (const feed of data.feeds) {
-    try {
-      const res = await axios.get(feed.url, { headers: { 'User-Agent': 'discord-github-bot' }, timeout: 15000 });
-      const raw = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
-      const parsed = parser.parse(raw);
-
-      // Support both Atom (<feed><entry>) and RSS (<rss><channel><item>)
-      const entries = asArray(parsed?.feed?.entry).concat(asArray(parsed?.rss?.channel?.item));
-
-      if (!entries.length) continue;
-
-      // Migrate old lastSeen-based feeds to timestamp-based tracking
-      if (!feed.lastTimestamp && feed.lastSeen && Object.keys(feed.lastSeen).length > 0) {
-        feed.lastTimestamp = new Date().toISOString();
-        delete feed.lastSeen;
-        writeData();
-        continue;
-      }
-
-      const isNewFeed = !feed.lastTimestamp;
-      const lastTimestamp = feed.lastTimestamp ? new Date(feed.lastTimestamp) : null;
-
-      // Find the max updated timestamp across all entries (to save as the new watermark)
-      let maxTimestamp = lastTimestamp;
-      const newEntries = [];
-
-      for (const entry of entries) {
-        const updatedStr = entry.updated || entry.pubDate || '';
-        const updatedDate = updatedStr ? new Date(updatedStr) : null;
-
-        if (updatedDate && !isNaN(updatedDate.getTime())) {
-          if (!maxTimestamp || updatedDate > maxTimestamp) maxTimestamp = updatedDate;
-          if (!isNewFeed && lastTimestamp && updatedDate > lastTimestamp) {
-            newEntries.push({ entry, updatedDate });
-          }
-        }
-      }
-
-      // Save the new high-water mark
-      if (maxTimestamp) {
-        feed.lastTimestamp = maxTimestamp.toISOString();
-        writeData();
-      }
-
-      if (isNewFeed || !newEntries.length) continue;
-
-      // Announce in chronological order (oldest first)
-      newEntries.sort((a, b) => a.updatedDate - b.updatedDate);
-
-      for (const { entry } of newEntries) {
-        // Resolve link href — Atom uses <link href="..."/>, RSS uses <link>text</link>
-        const linkHref = entry.link?.['@_href']
-          || (typeof entry.link === 'string' ? entry.link : null)
-          || entry.link?.['#text'];
-
-        const repo = repoFromUrl(linkHref) || repoFromUrl(entry.id);
-        if (!repo) continue;
-
-        // Skip repos already manually tracked — they're handled by checkAllRepos
-        if (data.repos.some(r => r.repo === repo)) continue;
-
-        const title = typeof entry.title === 'string' ? entry.title : entry.title?.['#text'] || '';
-        const msg = `New release in **${repo}**: **${title}** — <${linkHref || entry.id}>`;
-        activeChannels.forEach(ch => ch.send(msg));
-      }
-    } catch (err) {
-      console.error(`Error checking feed ${feed.url}:`, err.message);
+  async function poll(entries, check) {
+    if (!entries.length) return;
+    const channels = [];
+    for (const { channelId } of data.channels) {
+      const ch = await client.channels.fetch(channelId).catch(() => null);
+      if (ch?.send) channels.push(ch);
     }
+    if (!channels.length) return;
+    for (const entry of entries) {
+      try {
+        const messages = await check(entry);
+        for (const content of messages) {
+          await Promise.all(channels.map(ch =>
+            ch.send({ content, allowedMentions: { parse: [] } })
+              .catch(err => console.error(`Could not notify channel ${ch.id}:`, err.message))
+          ));
+        }
+      } catch (err) {
+        console.error(`Error checking ${entry.url || repoLabel(entry)}:`, err.message);
+      }
+    }
+    writeData();
+  }
+
+  client.once('ready', async () => {
+    console.log(`Logged in as ${client.user.tag}`);
+    const definitions = commands.map(cmd => cmd.data.toJSON());
+    for (const guild of client.guilds.cache.values()) await guild.commands.set(definitions);
+
+    const checkAllRepos = () => poll(data.repos, monitor.pollRepository);
+    const checkAllFeeds = () => poll(data.feeds, monitor.pollFeed);
+    await checkAllRepos();
+    setInterval(checkAllRepos, 30 * 60 * 1000);
+    await checkAllFeeds();
+    setInterval(checkAllFeeds, 15 * 60 * 1000);
+  });
+  client.login(DISCORD_TOKEN);
+}
+
+function checkAddress(address) {
+  const ip = ipaddr.parse(address);
+  const globalIPv6 = ip.kind() === 'ipv6' && ip.match(ipaddr.parse('2000::'), 3);
+  if (ip.range() !== 'unicast' || (ip.kind() === 'ipv6' && !globalIPv6)) {
+    throw new Error('Only public network addresses are supported.');
   }
 }
 
-// GitHub API helper
-async function githubFetch(url) {
-  const headers = { 'User-Agent': 'discord-github-bot' };
-  if (GITHUB_TOKEN) headers['Authorization'] = `token ${GITHUB_TOKEN}`;
-  const res = await axios.get(url, { headers });
-  return res.data;
+// Check the addresses used by the socket itself, avoiding a second DNS lookup.
+function publicLookup(host, options, callback) {
+  dns.lookup(host, { ...options, all: true }, (error, addresses) => {
+    if (error) return callback(error);
+    try {
+      if (!addresses.length) throw new Error('No addresses found.');
+      for (const { address } of addresses) checkAddress(address);
+    } catch (err) {
+      return callback(err);
+    }
+    if (options.all) return callback(null, addresses);
+    callback(null, addresses[0].address, addresses[0].family);
+  });
 }
 
-client.login(DISCORD_TOKEN);
+async function publicGet(url, { githubToken, timeout = 10000, feed = false } = {}) {
+  const signal = AbortSignal.timeout(timeout);
+  let target = new URL(url);
+  for (let redirects = 0; ; redirects++) {
+    if (target.username || target.password ||
+        (target.protocol !== 'https:' && !(feed && target.protocol === 'http:'))) {
+      throw new Error('Unsupported URL.');
+    }
+    const host = target.hostname.replace(/^\[|\]$/g, '');
+    // Node bypasses lookup for IP literals.
+    if (net.isIP(host)) checkAddress(host);
+
+    const headers = { 'User-Agent': 'discord-github-bot' };
+    if (githubToken && target.origin === 'https://api.github.com' && !feed) {
+      headers.Authorization = `token ${githubToken}`;
+    }
+    const res = await axios.get(target.href, {
+      headers, signal, timeout, lookup: publicLookup, proxy: false, maxRedirects: 0,
+      maxContentLength: 8 * 1024 * 1024,
+      responseType: feed ? 'text' : 'json',
+      validateStatus: status => (status >= 200 && status < 300) ||
+        (feed && redirects < 5 && [301, 302, 303, 307, 308].includes(status)),
+    });
+    if (res.status < 300) return res.data;
+    if (!res.headers.location) throw new Error('Missing redirect destination.');
+    target = new URL(res.headers.location, target);
+  }
+}
+
+const knownHosts = {
+  'github.com': 'github',
+  'gitlab.com': 'gitlab',
+  'codeberg.org': 'forgejo',
+};
+
+function parseRepo(input, fromFeed = false) {
+  if (typeof input !== 'string') return null;
+  let text = input.trim();
+  if (!fromFeed && /^[\w.-]+\/[\w.-]+$/.test(text)) text = 'github.com/' + text;
+  if (!fromFeed && !/^https?:\/\//i.test(text)) text = 'https://' + text;
+
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
+  const host = url.host === 'www.github.com' ? 'github.com' : url.host;
+  if (!url.hostname.includes('.') && !url.hostname.startsWith('[')) return null;
+
+  let parts = url.pathname.slice(1).replace(/\/$/, '').split('/');
+  if (fromFeed) {
+    const separator = parts.indexOf('-', 2);
+    if (separator >= 2) parts = parts.slice(0, separator);
+    else if (host === 'github.com' || ['releases', 'tags', 'src'].includes(parts[2])) {
+      parts = parts.slice(0, 2);
+    }
+  }
+  parts[parts.length - 1] = parts.at(-1).replace(/\.git$/, '');
+  if (parts.length < 2 || parts.some(p => !/^[\w.-]+$/.test(p) || p === '.' || p === '..' || p === '-')) return null;
+  if (['github.com', 'codeberg.org'].includes(host) && parts.length !== 2) return null;
+  return { host, repo: parts.join('/') };
+}
+
+// Entries written before multi-host support contain only owner/repo.
+function repoLabel({ host = 'github.com', repo }) {
+  return host === 'github.com' ? repo : `${host}/${repo}`;
+}
+
+function repoKey({ host = 'github.com', repo }) {
+  return `${host}/${repo}`.toLowerCase();
+}
+
+function apiBase({ provider, host, repo }) {
+  if (provider === 'github') return `https://api.github.com/repos/${repo}`;
+  if (provider === 'gitlab') return `https://${host}/api/v4/projects/${encodeURIComponent(repo)}`;
+  return `https://${host}/api/v1/repos/${repo}`;
+}
+
+const parser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  parseTagValue: false,
+  isArray: name => ['entry', 'item', 'link'].includes(name),
+});
+
+function entryLinks(entry) {
+  // Prefer Atom's alternate HTML link over self links and enclosures.
+  const links = (entry.link || [])
+    .filter(link => !link['@_rel'] || link['@_rel'] === 'alternate')
+    .map(link => typeof link === 'string' ? link : link['@_href'] || link['#text']);
+  return [...new Set([...links, entry.id, entry.guid?.['#text'] || entry.guid])]
+    .filter(link => typeof link === 'string' && /^https?:\/\//i.test(link));
+}
+
+function createMonitor(data, writeData, githubToken, get = publicGet) {
+  data.instances ??= {};
+  const failures = new Map();
+
+  async function checkProject(project) {
+    const { provider, repo } = project;
+    const metadata = await get(apiBase(project), {
+      timeout: 5000, githubToken: provider === 'github' ? githubToken : undefined,
+    });
+    const path = provider === 'gitlab' ? metadata?.path_with_namespace : metadata?.full_name;
+    if (typeof path !== 'string' || path.toLowerCase() !== repo.toLowerCase()) {
+      throw new Error('Unexpected repository response.');
+    }
+  }
+
+  async function resolve(ref, validate = false) {
+    const { host, repo } = ref;
+    let provider = knownHosts[host] || data.instances[host];
+    let checked = false;
+    if (!provider) {
+      const key = repoKey(ref);
+      const now = Date.now();
+      for (const [k, until] of failures) if (until <= now) failures.delete(k);
+      if (failures.has(key)) throw new Error('Could not identify repository.');
+
+      if (!failures.has(host)) {
+        const version = await get(`https://${host}/api/forgejo/v1/version`, { timeout: 4000 })
+          .catch(() => null);
+        const number = version?.version ?? version?.number;
+        if (typeof number === 'string' && /^v?\d+\./.test(number)) {
+          provider = 'forgejo';
+        } else {
+          failures.set(host, now + 60000);
+        }
+      }
+      if (!provider) {
+        try {
+          await checkProject({ ...ref, provider: 'gitlab' });
+        } catch (err) {
+          failures.set(key, now + 60000);
+          throw err;
+        }
+        provider = 'gitlab';
+        checked = true;
+      }
+      data.instances[host] = provider;
+      writeData();
+    }
+    if (provider !== 'gitlab' && repo.split('/').length !== 2) {
+      throw new Error('Expected owner/repository.');
+    }
+    const project = { host, repo, provider };
+    if (validate && !checked) await checkProject(project);
+    return project;
+  }
+
+  // The same poll seeds a new subscription silently and checks existing ones.
+  async function pollRepository(entry) {
+    const initial = !Object.hasOwn(entry, 'lastRelease') || entry.lastRelease === '';
+    const { provider = 'github', host = 'github.com', repo } = entry;
+    const base = apiBase({ provider, host, repo });
+    const gitlab = provider === 'gitlab';
+    const limit = provider === 'forgejo' ? 'limit=1' : 'per_page=1';
+    async function first(resource) {
+      const path = gitlab && resource !== 'releases' ? 'repository/' + resource : resource;
+      const items = await get(`${base}/${path}?${limit}`, {
+        githubToken: provider === 'github' ? githubToken : undefined,
+      });
+      if (!Array.isArray(items)) throw new Error('Unexpected API response.');
+      return items[0];
+    }
+
+    const tag = (await first('tags'))?.name;
+    const release = await first('releases').catch(err => {
+      // Forgejo mirrors can have the release feature disabled while exposing tags.
+      if (provider !== 'forgejo' || err.response?.status !== 404) throw err;
+    });
+    // Empty repositories can return an error for commits even when tags work.
+    const head = !initial && await first('commits').catch(err => {
+      console.error(`Could not read commits for ${repoLabel(entry)}:`, err.message);
+    });
+    const commit = gitlab ? head?.id : head?.sha;
+    if (commit && commit !== entry.lastCommit) {
+      entry.lastCommit = commit;
+      entry.lastCommitDate = new Date().toISOString();
+    }
+
+    const releaseId = gitlab ? release?.tag_name : release?.id;
+    const newRelease = releaseId != null && releaseId !== entry.lastRelease;
+    const newTag = tag && tag !== entry.lastTag;
+    if (initial || newTag) entry.lastTag = tag ?? null;
+    if (initial || newRelease) entry.lastRelease = releaseId ?? null;
+    if (initial) return [];
+
+    const root = `https://${host}/${repo}`;
+    const label = repoLabel(entry);
+    if (newRelease) {
+      const url = gitlab ? `${root}/-/releases/${encodeURIComponent(releaseId)}` : release.html_url;
+      return [`New release in **${label}**: **${release.name || release.tag_name}** — <${url}>`];
+    }
+    if (newTag) {
+      const path = { gitlab: '-/tags', forgejo: 'src/tag', github: 'releases/tag' }[provider];
+      return [`New tag in **${label}**: \`${tag}\` — <${root}/${path}/${encodeURIComponent(tag)}>`];
+    }
+    return [];
+  }
+
+  async function pollFeed(feed) {
+    const raw = await get(feed.url, { feed: true, timeout: 15000 });
+    const parsed = parser.parse(raw);
+    const entries = [...(parsed.feed?.entry || []), ...(parsed.rss?.channel?.item || [])];
+    if (!entries.length) return [];
+
+    if (!feed.lastTimestamp && Object.keys(feed.lastSeen || {}).length) {
+      feed.lastTimestamp = new Date().toISOString();
+      delete feed.lastSeen;
+      return [];
+    }
+
+    const last = Date.parse(feed.lastTimestamp);
+    let newest = last;
+    const updates = [];
+    for (const entry of entries) {
+      const time = Date.parse(entry.updated || entry.pubDate || entry.published);
+      if (!Number.isFinite(time)) continue;
+      if (!Number.isFinite(newest) || time > newest) newest = time;
+      if (time > last || (feed.retry && feed.retry.includes(entryLinks(entry)[0]))) {
+        updates.push({ time, entry });
+      }
+    }
+
+    const messages = [];
+    const retry = [];
+    for (const { entry, time } of updates.sort((a, b) => a.time - b.time)) {
+      const links = entryLinks(entry);
+      let failed = false;
+      for (const link of links) {
+        const ref = parseRepo(link, true);
+        if (!ref) continue;
+        if (data.repos.some(r => repoKey(r) === repoKey(ref))) {
+          failed = false;
+          break;
+        }
+        try {
+          const project = await resolve(ref);
+          const title = typeof entry.title === 'string' ? entry.title : entry.title?.['#text'] || '';
+          messages.push(`New release in **${repoLabel(project)}**: **${title}** — <${link}>`);
+          failed = false;
+          break;
+        } catch {
+          // Another link or the entry ID may point to a recognized host.
+          failed = true;
+        }
+      }
+      // Retry a failed discovery on the next poll without replaying successful entries.
+      if (failed && time > last) retry.push(links[0]);
+    }
+    if (retry.length) feed.retry = retry;
+    else delete feed.retry;
+    if (Number.isFinite(newest)) feed.lastTimestamp = new Date(newest).toISOString();
+    return messages;
+  }
+
+  return { parseRepo, repoKey, repoLabel, resolve, pollRepository, pollFeed, get };
+}
+
+if (require.main === module) startBot();
+module.exports = { createMonitor, publicGet };

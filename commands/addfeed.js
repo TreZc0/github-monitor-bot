@@ -1,6 +1,4 @@
 const { SlashCommandBuilder, MessageFlags } = require('discord.js');
-const axios = require('axios');
-const { XMLParser } = require('fast-xml-parser');
 
 module.exports = {
   data: new SlashCommandBuilder()
@@ -11,7 +9,7 @@ module.exports = {
         .setDescription('URL to an Atom/XML feed (e.g. a recent.atom file)')
         .setRequired(true)
     ),
-  async execute(interaction, data, writeData) {
+  async execute(interaction, data, writeData, monitor) {
     const url = interaction.options.getString('url').trim();
 
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
@@ -30,13 +28,7 @@ module.exports = {
     // Validate the URL is reachable and looks like XML/Atom
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     try {
-      const res = await axios.get(url, { headers: { 'User-Agent': 'discord-github-bot' }, timeout: 10000 });
-      const contentType = res.headers['content-type'] || '';
-      const body = res.data;
-      if (typeof body !== 'string' && typeof body !== 'object') {
-        return interaction.editReply('Could not parse the feed — unexpected response type.');
-      }
-      const raw = typeof body === 'string' ? body : JSON.stringify(body);
+      const raw = await monitor.get(url, { feed: true });
       if (!raw.includes('<feed') && !raw.includes('<rss') && !raw.includes('<channel')) {
         return interaction.editReply('The URL does not appear to be an Atom/RSS feed.');
       }
