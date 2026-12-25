@@ -262,14 +262,16 @@ function createMonitor(data, writeData, githubToken, get = publicGet) {
     const { provider = 'github', host = 'github.com', repo } = entry;
     const base = apiBase({ provider, host, repo });
     const gitlab = provider === 'gitlab';
-    const limit = provider === 'forgejo' ? 'limit=1' : 'per_page=1';
     async function first(resource) {
+      // Authenticated GitHub requests can include drafts ahead of published releases.
+      const skipDrafts = provider === 'github' && resource === 'releases';
+      const limit = provider === 'forgejo' ? 'limit=1' : `per_page=${skipDrafts ? 5 : 1}`;
       const path = gitlab && resource !== 'releases' ? 'repository/' + resource : resource;
       const items = await get(`${base}/${path}?${limit}`, {
         githubToken: provider === 'github' ? githubToken : undefined,
       });
       if (!Array.isArray(items)) throw new Error('Unexpected API response.');
-      return items[0];
+      return skipDrafts ? items.find(item => !item.draft) : items[0];
     }
 
     const tag = (await first('tags'))?.name;
